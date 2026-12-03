@@ -497,6 +497,32 @@ const SCENES = [
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
   /* ---------------- 全景渲染 ---------------- */
+  /* ---------------- 兜底提示：避免"黑屏一片、怎么点都不动" ---------------- */
+  let noticeEl = null;
+  function showNotice(title, msg) {
+    if (!noticeEl) {
+      noticeEl = document.createElement('div');
+      noticeEl.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;'
+        + 'background:rgba(7,13,10,.96);color:#e8e1cf;text-align:center;padding:34px;line-height:1.95;'
+        + 'font-family:"Microsoft YaHei","PingFang SC",system-ui,sans-serif';
+      document.body.appendChild(noticeEl);
+    }
+    noticeEl.innerHTML = '<div><div style="font-family:var(--serif,serif);font-size:21px;letter-spacing:.12em;margin-bottom:14px">'
+      + title + '</div><div style="font-size:14px;opacity:.78;max-width:620px;margin:0 auto">' + msg + '</div></div>';
+  }
+  function hideNotice() { if (noticeEl) { noticeEl.remove(); noticeEl = null; } }
+
+  const glOK = (() => {
+    try {
+      const c = document.createElement('canvas');
+      return !!(c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl'));
+    } catch (e) { return false; }
+  })();
+  if (!glOK) {
+    showNotice('无法启动 3D 渲染', '当前浏览器没有开启 WebGL，常见于微信内置浏览器、部分安卓平板或省电模式。<br>请点右上角「···」→「在浏览器打开」，用 Chrome / Safari / Edge 再试一次。');
+    return;
+  }
+
   const canvas = $('#gl');
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
@@ -508,11 +534,18 @@ const SCENES = [
   scene3d.add(new THREE.Mesh(geo, mat));
   /* 手机显存紧张或切到后台时 WebGL 上下文会丢，旧代码没有监听，丢了就永久黑屏/卡死。
      这里在恢复后重新上传当前场景贴图。 */
-  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); }, false);
+  let lostTimer = 0;
+  canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    lostTimer = setTimeout(() => {
+      showNotice('显存不足，画面暂停了', '正在自动恢复……如果一直这样，请关闭其它标签页后刷新本页，或换一台内存更大的设备。');
+    }, 3000);
+  }, false);
   canvas.addEventListener('webglcontextrestored', () => {
     texCache.clear(); order.length = 0; curTexId = null;
     mat.map = null; mat.needsUpdate = true;
     getTex(SCENES[idx].id, (tx) => { mat.map = tx; curTexId = SCENES[idx].id; mat.needsUpdate = true; });
+    clearTimeout(lostTimer); hideNotice();
   }, false);
 
   let lon = 0, lat = 0, tLon = 0, tLat = 0, fov = 76, tFov = 76;
