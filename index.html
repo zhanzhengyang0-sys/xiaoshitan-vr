@@ -524,8 +524,9 @@ const SCENES = [
   }
 
   const canvas = $('#gl');
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: !(window.innerWidth < 900), powerPreference: 'high-performance' });
+  const DPR_CAP = (window.innerWidth < 900) ? 1.5 : 1.75;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, DPR_CAP));
   const scene3d = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(76, 1, 0.1, 1400);
   const geo = new THREE.SphereGeometry(600, 72, 44);
@@ -584,7 +585,7 @@ const SCENES = [
   const texCache = new Map();
   const order = [];
   let curTexId = null;
-  const MAX_TEX = 3;
+  const MAX_TEX = 1;
   /* 只淘汰"非当前场景"的贴图：旧代码 shift() 会把正在显示的贴图 dispose 掉，
      表现为切到某些镜头后画面全黑/彻底不动。 */
   function trimTex() {
@@ -594,7 +595,7 @@ const SCENES = [
       if (k < 0) break;
       const old = order.splice(k, 1)[0];
       const ot = texCache.get(old);
-      if (ot) { ot.dispose(); texCache.delete(old); }
+      if (ot) { try { ot.image = null; } catch (e) {} ot.dispose(); texCache.delete(old); }
     }
   }
   function getTex(id, cb) {
@@ -630,14 +631,23 @@ const SCENES = [
   function fadeSwap(fn) {
     if (SNAP) { fn(); return; }
     fadeEl.classList.add('on');
-    setTimeout(() => { fn(); requestAnimationFrame(() => setTimeout(() => fadeEl.classList.remove('on'), 40)); }, 330);
+    setTimeout(() => {
+      const tex = fn();
+      const reveal = () => requestAnimationFrame(() => setTimeout(() => fadeEl.classList.remove('on'), 40));
+      if (!tex || tex.image) { reveal(); return; }
+      let waited = 0;
+      const iv = setInterval(() => {
+        waited += 60;
+        if (tex.image || waited > 1800) { clearInterval(iv); reveal(); }
+      }, 60);
+    }, 330);
   }
 
   function enterScene(i, silent) {
     idx = (i + SCENES.length) % SCENES.length;
     const sc = SCENES[idx];
     const doSwap = () => {
-      mat.map = getTex(sc.id); curTexId = sc.id; trimTex();
+      curTexId = sc.id; mat.map = getTex(sc.id); trimTex();
       mat.needsUpdate = true;
       tLon = lon0(sc) + (sc.yaw || 0); lon = tLon; tLat = sc.pitch == null ? -5 : sc.pitch; lat = tLat; tFov = sc.fov || 76; fov = tFov;
       autoRotate = true;
@@ -645,11 +655,11 @@ const SCENES = [
       paintSceneUI(sc);
       mode = 'viewer'; showPage('viewer');
       lastInteract = performance.now();
+      return mat.map;
     };
     if (silent) { doSwap(); } else { fadeSwap(doSwap); }
     // 预载相邻
-    setTimeout(() => { getTex(SCENES[(idx + 1) % SCENES.length].id); }, 1600);
-    setTimeout(() => { getTex(SCENES[(idx - 1 + SCENES.length) % SCENES.length].id); }, 4200);
+    /* 不预载相邻场景：贴图峰值降到 1 张，手机上不会出现显存尖峰 */
   }
 
   function paintSceneUI(sc) {
@@ -1161,9 +1171,29 @@ const SCENES = [
   let hintGone = false;
   function markHint(v) { if (!v && !hintGone) { hintGone = true; $('#scrollHint').style.opacity = 0; } }
 
-  /* ---------------- 主循环 ---------------- */
+  /* ---------------- 主循环 ----------------
+     整个循环包 try/catch：任何一帧里抛异常，旧版会让 requestAnimationFrame 链断掉，
+     画面就永久停在最后一帧（看起来"卡死、怎么拖都不动"）。现在异常只丢这一帧。 */
   let t0 = 0;
+  let errCount = 0, lastErr = '', hudEl = null, fpsN = 0, fpsT = 0, fpsVal = 0;
+  const DIAG = Q.has('diag');
+  function updateHud() {
+    if (!DIAG) return;
+    if (!hudEl) {
+      hudEl = document.createElement('div');
+      hudEl.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:99998;background:rgba(0,0,0,.78);'
+        + 'color:#9fe3b3;font:12px/1.6 ui-monospace,Consolas,monospace;padding:6px 9px;border-radius:4px;'
+        + 'white-space:pre;pointer-events:none';
+      document.body.appendChild(hudEl);
+    }
+    hudEl.textContent = 'FPS ' + fpsVal + '  贴图 ' + order.length + '  缓存 ' + texCache.size
+      + '\n场景 ' + (SCENES[idx] ? SCENES[idx].id : '-') + '  mode ' + mode
+      + '\n错误 ' + errCount + (lastErr ? ('  ' + String(lastErr).slice(0, 60)) : '');
+  }
+  window.addEventListener('error', (e) => { errCount++; lastErr = e.message || 'error'; updateHud(); });
+  window.addEventListener('unhandledrejection', (e) => { errCount++; lastErr = (e.reason && e.reason.message) || 'reject'; updateHud(); });
   function loop(t) {
+    try {
     if (!t0) t0 = t;
     // 视口自检（无头 Chrome 下 innerWidth 会滞后）
     if (window.innerWidth !== lastVW || window.innerHeight !== lastVH) { resize(); initMotes(); }
@@ -1188,9 +1218,16 @@ const SCENES = [
     updateSpots();
     drawDust(t);
     renderer.render(scene3d, camera);
+      if (DIAG) {
+        fpsN++;
+        if (t - fpsT > 500) { fpsVal = Math.round(fpsN * 1000 / Math.max(1, t - fpsT)); fpsN = 0; fpsT = t; updateHud(); }
+      }
+    } catch (e) {
+      errCount++; lastErr = (e && e.message) || String(e);
+      updateHud();
+    }
     requestAnimationFrame(loop);
   }
-
   /* ---------------- 启动 ---------------- */
   function boot() {
     if (Q.has('clean')) document.body.classList.add('clean');
